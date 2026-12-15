@@ -192,7 +192,7 @@ merged in [#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179). M-3
 |---|-------------|-------|--------|-------|-----------|
 | M-1 | `objectClass` on AlarmEventRecord | 2.0.0 | ✅ Done (#5179) | See [AlarmEventRecord](#alarmeventrecord), [DB: alarm_event_record](#db-schema-alarm_event_record-m-1-m-9) | Yes (when mandatory) |
 | M-2 | `eventFilter` on AlarmSubscriptionInfo | 2.2.0 (v13) | ✅ Done (#5179) | See [AlarmSubscriptionInfo](#alarmsubscriptioninfo), [DB: alarm_subscription_info](#db-schema-alarm_subscription_info-m-2-m-10) | No |
-| M-3 | PATCH `/alarmSubscriptions/{id}` | 2.2.0 (v13) | ✅ Done (#5179), **no ETag** | Conditional updates (ETag / If-Match / 412) not supported. See [Missing Endpoints](#missing-endpoints), [AlarmSubscriptionUpdate](#alarmsubscriptionupdate-new-type) | No |
+| M-3 | PATCH `/alarmSubscriptions/{id}` | 2.2.0 (v13) | ✅ Done (#5179), **no ETag** | Conditional updates (ETag / If-Match / 412) not supported. See [AlarmSubscriptionUpdate](#alarmsubscriptionupdate-new-type) | No |
 | M-4 | `objectClass` on Alarm Change Notification | 2.0.0 | ✅ Done (#5179) | See [Alarm Change Notification](#alarm-change-notification) | No |
 | M-5 | `objectRef` on Alarm Change Notification | 2.0.0 | ✅ Done (#5179), **root-relative** | Emitted as a root-relative path; absolute URL requires a public base URL — documented interoperability limitation. See [Alarm Change Notification](#alarm-change-notification) | No |
 | M-6 | `consumerSubscriptionId` in notification | 2.0.0 | ✅ Done (#5179) | See [Alarm Change Notification](#alarm-change-notification) | No |
@@ -209,7 +209,6 @@ merged in [#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179). M-3
 
 | Resource | URI | Method | Since | Action |
 |----------|-----|--------|-------|--------|
-| Alarm Subscription Update | `/alarmSubscriptions/{id}` | PATCH | 2.2.0 (v13) | New method + `AlarmSubscriptionUpdate` body |
 | Purge Alarms Task | `/alarms/purge` | POST | 1.2.0 | New async endpoint: `202` + `Location`, `409` on conflict. All other methods `405`. |
 | Task Operation List | `/taskOperations` | GET | 1.2.0 | New endpoint: `200` `TaskOperationInfo[]`. All other methods `405`. |
 | Task Operation Occurrence | `/taskOperations/{operationOccurrenceId}` | GET | 1.2.0 | New endpoint: `200` `TaskOperationInfo`. All other methods `405`. |
@@ -269,12 +268,11 @@ merged in [#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179). M-3
 | `eventFilter` | EventFilter | 0..1 | 2.2.0 (v13) |
 | `callback` | Uri | 0..1 | 2.2.0 (v13) |
 
-> **Implementation note:** The spec lists 412 Precondition Failed for ETag
-> mismatch. The current codebase does not use ETags for any endpoint.
-> ETag generation (`If-Match` / `If-None-Match` handling) and atomic update
-> semantics should be addressed during PR 2 implementation. If deferred,
-> document that conditional updates are not yet supported and omit 412 from
-> the initial OpenAPI spec.
+> **Current implementation:** Subscription PATCH supports JSON Merge Patch and
+> returns `200` on success. The spec lists `412 Precondition Failed` for an ETag
+> mismatch, but this endpoint does not support ETag/`If-Match` or declare a
+> `412` response in OpenAPI. Conditional updates remain an interoperability
+> limitation, not a missing endpoint.
 
 #### Alarm Change Notification
 
