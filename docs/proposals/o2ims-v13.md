@@ -2,7 +2,7 @@
 
 ```yaml
 title: o2ims-v13
-version: "3.7"
+version: "3.14"
 authors:
   - @rauherna
 reviewers:
@@ -10,7 +10,7 @@ reviewers:
 approvers:
   - TBD
 creation-date: 2026-09-21
-last-updated: 2026-11-23
+last-updated: 2026-12-14
 change-history: "#appendix-b-document-version-history"
 ```
 
@@ -32,6 +32,17 @@ change-history: "#appendix-b-document-version-history"
 - [5. Monitoring/Alarms Interface Analysis](#5-monitoringalarms-interface-analysis-o2ims_infrastructuremonitoring)
   - [5.1 API Version History](#51-api-version-history)
   - [5.2 Gap Assessment](#52-gap-assessment)
+    - [probableCauseId Population (M-14)](#probablecauseid-population-m-14)
+      - [Implementation changes for two ConfigMaps](#implementation-changes-for-two-configmaps)
+      - [ConfigMap loading and validation](#configmap-loading-and-validation)
+      - [ConfigMap watches and reconciliation](#configmap-watches-and-reconciliation)
+      - [Partial ConfigMap update](#partial-configmap-update)
+      - [Cold start during a partial edit](#cold-start-during-a-partial-edit)
+      - [ConfigMap change propagation](#configmap-change-propagation)
+      - [Dictionary REST contract](#dictionary-rest-contract)
+      - [Event identity, storage, and coverage](#event-identity-storage-and-coverage)
+    - [Purge Alarms + Task Operations (M-11, M-12, M-13)](#purge-alarms--task-operations-m-11-m-12-m-13)
+      - [DB Schema additions: purge + task operations (M-11, M-12, M-13)](#db-schema-additions-purge--task-operations-m-11-m-12-m-13)
 - [6. Phased Implementation](#6-phased-implementation)
 - [7. Verification Plan](#7-verification-plan)
 - [Appendix A: Spec Reference Mapping](#appendix-a-spec-reference-mapping)
@@ -191,7 +202,7 @@ merged in [#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179). M-3
 | M-11 | `POST /alarms/purge` (Purge Alarms Task) | 1.2.0 | ⬜ Open | New async endpoint. See [Purge Alarms + Task Operations](#purge-alarms--task-operations-m-11-m-12-m-13) | No (additive) |
 | M-12 | `GET /taskOperations`, `GET /taskOperations/{id}` | 1.2.0 | ⬜ Open | New endpoints backing async purge. See [Purge Alarms + Task Operations](#purge-alarms--task-operations-m-11-m-12-m-13) | No (additive) |
 | M-13 | Purge suppression (no resurrection of acked-active alarms) | impl | ⬜ Open | New DB state + sync-path guard. See [Purge Alarms + Task Operations](#purge-alarms--task-operations-m-11-m-12-m-13) | No |
-| M-14 | `probableCauseId` populated on AlarmEventRecord | 1.0.0 | ⬜ Open (unpopulated) | Alert-name mapping table → `indeterminate` fallback; also builds dictionary `probableCauses`. See [probableCauseId Population](#probablecauseid-population-m-14) | No (additive) |
+| M-14 | `probableCauseId` populated on AlarmEventRecord | 1.0.0 | ⬜ Open (unpopulated) | Two authoritative ConfigMaps (cause registry and alert-name mapping) → code `"0"` fallback; also builds dictionary `probableCauses`. See [probableCauseId Population](#probablecauseid-population-m-14) | No (additive) |
 
 #### Missing Endpoints
 
@@ -325,92 +336,428 @@ concept. A meaningful probable cause is therefore domain classification we must
 own, not something derivable from the alert itself (echoing the alert name is not
 a cause).
 
-**Mechanism — embedded alert-name mapping table → reserved `indeterminate` code:**
+**Mechanism — two authoritative ConfigMaps:**
 
-1. Maintain a versioned, **embedded** `alertName → probableCauseCode` table (YAML),
-   bootstrapped from the published OCP monitoring / kube-prometheus / ACM alert
-   catalogs. Key on `alertName` with an optional `(alertName, severity)` qualifier.
-   Codes are drawn from the shared ITU-T X.733 / 3GPP TS 28.111 [42] probable-cause
-   taxonomy — so **the same code denotes the same cause across every dictionary** —
-   and each carries `probableCauseDescription` / `standardReference`. The embedded
-   default is authoritative; an operator-supplied ConfigMap may *extend* it (union
-   by alert-name key; embedded entries win) but is not a dependency.
-2. At dictionary-generation time (resources + cluster collectors), build each
-   dictionary's `probableCauses` list from the distinct codes used by that resource
-   type **plus the reserved `indeterminate` code, always included**. Record each
-   definition's code in its `alarmAdditionalFields`.
-3. **The fallback is total.** Any alarm that cannot be resolved to a mapped code is
-   assigned the reserved **`indeterminate`** code. This covers *every* miss — an
-   unmapped alert name, a missing/absent `ObjectTypeID`, and a dictionary
-   fetch/lookup failure. Echoing the alert name is never used.
-4. The alarms server, which already resolves `alarmDefinitionId` from the fetched
-   dictionary (`resourceserver.go` / `clusterserver.go` / `converter.go`), reads the
-   associated code in the same lookup and sets `probableCauseId` on the record.
-   **`converter.go` must change:** today it looks up only when `ObjectTypeID` is
-   present, logs failures, and still appends a record with a nil `ProbableCauseID`
-   (serialized as a zero UUID). Under this design it assigns the `indeterminate` id
-   on any such miss, so a persisted `probableCauseId` is **never nil/zero**.
+1. The operator supplies a cause-registry ConfigMap,
+   `oran-o2ims/oran-o2ims-probable-cause-standard`, with
+   `data.probable-causes.yaml`. Its `standard` section declares one 3GPP
+   TS 28.111 Annex B reference and a code-to-description map. A second
+   ConfigMap, `oran-o2ims/oran-o2ims-probable-cause-mapping`, has
+   `data.alert-mappings.yaml`; its `mapping` section declares
+   `defaultProbableCauseCode: "0"` (Indeterminate) and assigns **one code per
+   alert name**.
+   Severity does not select a different cause. Both ConfigMaps are required
+   and jointly authoritative. See the
+   [proposed pair of manifests](o2ims-v13-assets/probable-cause-mapping-review.yaml) and its
+   [mapping review](o2ims-v13-assets/probable-cause-mapping-review.md). There is no
+   embedded mapping or extension/merge precedence.
+2. The resources and cluster services validate the pair before generating
+   definitions. For each collected alerting rule, they select the code by
+   alert name and use `mapping.defaultProbableCauseCode` when the name is
+   absent. The current mapping schema requires that default to be `"0"`.
+   They store the selected code in the definition's proposed
+   `alarmAdditionalFields.probableCauseCode`. Each dictionary's required
+   `probableCauses` list contains the distinct codes used by its definitions
+   **plus `"0"`, always included**. The list expands the shared standard and
+   descriptions from the cause-registry ConfigMap into the v13 REST fields.
+3. The alarms server reads the code beside the definition ID through the
+   existing cluster and inventory dictionary REST responses. Initialize each
+   event's `probableCauseId` with the UUID for `"0"`; replace it only after a
+   successful definition-and-code lookup. An unknown alert, missing
+   `ObjectTypeID`, dictionary fetch failure, or absent definition therefore
+   leaves the nonzero Indeterminate UUID. Echoing the alert name is never used.
+   `converter.go` currently permits a nil `ProbableCauseID` on lookup failure
+   and must change. The alarms pod does not load either ConfigMap itself. Its
+   fixed code `"0"` fallback covers failed definition resolution; collectors
+   use `mapping.defaultProbableCauseCode` for discovered names absent from the
+   mapping.
 
-**`probableCauseId` identity — derived from the code alone.** `ProbableCause` is
-keyed by `probableCauseCode` (String) but the record column is
-`probable_cause_id uuid`. Derive the id from the **code only**:
-`probableCauseId = UUIDv5(oranProbableCauseNamespace, probableCauseCode)`, where
-`oranProbableCauseNamespace` is a fixed, committed namespace constant. This single
-choice is what keeps the whole feature small:
+##### Implementation changes for two ConfigMaps
 
-- **Self-resolving and dictionary-independent.** The id depends only on the code, so
-  a record's `probableCauseId` is resolvable without knowing which dictionary
-  produced it. `indeterminate` is simply
-  `UUIDv5(oranProbableCauseNamespace, "indeterminate")`, computable in every path —
-  so there is **no reserved fallback dictionary and no dictionary reference stored on
-  the record**.
-- **Stable across mapping changes.** Codes come from a shared taxonomy and are never
-  repurposed, so the same code always yields the same id. A mapping change may alter
-  *which* codes a resource type uses, but never the meaning or id of an existing
-  code — so previously emitted `probableCauseId` values stay meaningful. Dictionaries
-  therefore remain **current-state**: the existing `resource_type_id` upsert is
-  unchanged — no revisions, no pruning reconciler, no `mappingVersion` folded into
-  `alarmDictionaryId`.
-- **Resolution contract.** The authoritative source of `ProbableCause` definitions
-  is an **append-only probable-cause catalog** — the embedded taxonomy
-  (code → code-derived id, `probableCauseDescription`, `standardReference`). Codes
-  are **never removed or repurposed**, so every `probableCauseId = UUIDv5(ns, code)`
-  ever emitted stays resolvable even after an `alertName → code` remapping; a
-  per-resource `AlarmDictionary.probableCauses` is a current-state *view* of the
-  catalog. This is what keeps historical causes resolvable when a mapping changes
-  (the resource dictionary's live set may drop a code, but the catalog never does).
-- **Fallback resolution (no `objectTypeId`).** `indeterminate` is a **documented
-  global built-in** cause with a fixed, published id
-  (`UUIDv5(oranProbableCauseNamespace, "indeterminate")`); consumers resolve it by
-  that definition, independent of any dictionary, and it is also present in every
-  `AlarmDictionary.probableCauses`. Normal records resolve via
-  `objectTypeId → resource type → AlarmDictionary → probableCauses` (or the catalog)
-  by matching the code-derived id. Alarm records are retention-bound, so any
-  divergence between a record's code and a dictionary's live view is short-lived.
-  (The earlier reference to M-10 is dropped; M-10 governs a different field.)
+| Area | Changes |
+|------|---------|
+| Packaging | Maintain two source manifests under `config/`, include both in `config/default`, and generate both in the OLM bundle. OLM owns both complete payloads. |
+| Validation | Use one shared loader with a separate embedded schema for each payload. Validate each and cross-check mapping codes against the registry. |
+| Loading and permissions | Cluster and resources load and watch both ConfigMaps, then publish a validated pair. Add namespaced `get`, `list`, and `watch` Roles and bindings under `config/rbac/`; verify the generated CSV permissions. |
+| Catalog and REST refresh | Reconcile affected types, retry failures, and invalidate REST caches after applying the valid pair, including registry-only edits. Track the desired pair separately from per-type and service-wide applied state. |
+| Alarms pod and database | The split adds no additional dictionary REST fields or database columns beyond M-14. The alarms pod still receives the code through dictionary REST, caches it with the definition ID, derives the event UUID, and refreshes its maps when signaled after catalog changes. |
+| Developer tests | Use unit tests for strict YAML parsing, references between the ConfigMaps, missing and empty mappings, last-valid-pair retention, and failed type retries; use envtest for ConfigMap LIST/WATCH semantics. |
 
-**Migrations / backfill.** Per the `AGENTS.md` pre-GA convention (no production
-databases; modify baselines in place; no new incremental migrations), the
-`probableCauses` support and code population land in the existing baselines, and
-fresh deploys create every record under the M-14 path. There are therefore **no
-legacy rows to backfill and no new migration** — the non-null guarantee holds for
-all rows because the column and its population ship together.
+Keep source manifests under `config/alarms/` with names
+`probable-cause-standard` and `probable-cause-mapping`. Include them through
+`config/default/kustomization.yaml`; its `oran-o2ims-` prefix produces the
+installed names above without doubling the prefix. Run
+`make manifests && make bundle` and verify that `bundle/manifests/` contains
+both ConfigMaps. The bundle target removes its temporary `env-config`
+ConfigMap, not these manifests. Both complete payloads are OLM-owned; neither
+is an operator extension of the other.
 
-**Coverage observability.** Alert names are renamed/added across OCP/ACM releases,
-so table entries silently rot to `indeterminate`. Log — and expose a count metric
-for — every alarm that falls through to `indeterminate` (for any of the step-3
-reasons), turning coverage gaps into an actionable signal.
+For least-privilege ConfigMap access in `oran-o2ims`, add a namespaced `Role`
+and `RoleBinding` for each of the cluster and resources service accounts under
+`config/rbac/`, restricted to the two ConfigMap names. `config/default` includes
+that RBAC directory. Name each source Role and binding `cluster-server` or
+`resource-server` to match the service-account names used by the bundle
+cleanup. After `make bundle`, verify each service account's rules
+under `install.spec.permissions` in
+`bundle/manifests/oran-o2ims.clusterserviceversion.yaml`. The bundle target
+folds service RBAC into the CSV and removes its standalone service RBAC
+manifests; do not maintain a second copy of those permissions under `bundle/`.
 
-**Deferred (optional tier).** An `expr`/metric-based classifier, keyed off the
-`Expr` already stored in `alarmAdditionalFields`, could fill the unmapped tail
-with better-than-`indeterminate` causes. Deferred as an optional tier between the
-table and the fallback.
+##### ConfigMap loading and validation
 
-**Compliance note.** The spec mandates the field be *present*, not *meaningful*.
-Because every record is assigned a code-derived `probableCauseId` (the reserved
-`indeterminate` on any miss) and the `indeterminate` cause is present in every
-dictionary, `probableCauseId` is **guaranteed non-null and resolvable** from day
-one; meaningfulness is bounded by — and growable through — table curation.
+The [cause-registry schema](o2ims-v13-assets/probable-cause-standard.schema.yaml) and
+[alert-mapping schema](o2ims-v13-assets/probable-cause-mapping.schema.yaml) are review
+drafts. Move the maintained copies into one shared Go package used by cluster
+and resources, for example `internal/service/common/probablecause`, and embed
+them in each service binary. Compile both once per pod at startup with the
+vendored `jsonschema/v6` Draft 2020-12 validator and format assertions
+enabled. Reuse the compiled validators for startup reconciliation, watch
+events, and periodic rereads; do not recompile on each ConfigMap change. A
+packaged schema that cannot compile is a binary defect and fails service
+startup. The schemas are application assets, not additional ConfigMaps.
+
+The shared loader validates the pair in this order:
+
+1. Require both named ConfigMaps and their respective data keys.
+2. Parse exactly one YAML document from each value. Reject duplicate keys at
+   every depth, non-string keys, aliases, and merge keys before conversion to
+   data for JSON Schema validation.
+3. Apply each payload's own schema, including unexpected-field and supported
+   `schemaVersion` checks. Both currently use version `1`, but their versions
+   are independent and need not match in future revisions.
+4. Require every `mapping.alertMappings` code and
+   `mapping.defaultProbableCauseCode` to exist in
+   `standard.probableCauses`. Report the alert name and code for an unknown
+   mapping reference; never substitute `"0"` for an invalid reference.
+
+`mapping.alertMappings` is required, but `{}` is an intentional
+all-Indeterminate mode. In that mode, collectors write code `"0"` to every
+discovered definition, every affected dictionary lists Indeterminate, and
+new events use its stable UUID after the alarms pod refreshes its maps. In a
+nonempty map, a missing alert name also uses
+`mapping.defaultProbableCauseCode`, currently required to be `"0"`.
+Omitting `alertMappings` is invalid. There is no separate mapping content
+version or severity qualifier. Invalid runtime payloads follow the retention
+and retry policy below; they do not rewrite catalogs with fallback codes.
+
+Use unit tests for schema compilation and rejection of duplicate or non-string
+YAML keys, aliases, merge keys, multiple documents, unknown fields, unsupported
+schema versions, and codes absent from the registry. Distinguish an omitted
+`alertMappings` key from `{}`. In collector unit tests, verify that a valid
+empty map writes code `"0"` to definitions. Separately, pass those definitions
+and the validated registry to the dictionary converter and assert that its
+`probableCauses` list contains Indeterminate once. This converter test does not
+require a REST request; a handler test with a mocked repository can verify the
+GET response.
+
+##### ConfigMap watches and reconciliation
+
+The watches are proposed M-14 behavior; neither service currently watches
+these two ConfigMaps. Under the one-pod-per-service assumption, each cluster
+and resources pod first starts a namespace-scoped LIST/WATCH for each named
+ConfigMap. Each watch continues from its initial LIST's resource version so
+an edit between the LIST and WATCH is not missed
+([Kubernetes API concepts](https://kubernetes.io/docs/reference/using-api/api-concepts/)).
+The pod then immediately enqueues an initial reconciliation, which fetches
+and validates both ConfigMaps without waiting for a watch event or timer tick.
+Completion of either initial LIST also enqueues reconciliation, covering an
+edit between the startup fetch and watch establishment. Later add, update, or
+delete events for either object enqueue reconciliation. The validated pair's
+digest makes duplicate triggers harmless. The service accounts need `get`,
+`list`, and `watch` access to both names. With
+`resourceNames`-restricted RBAC, each LIST/WATCH must use a `metadata.name`
+field selector for its ConfigMap
+([Kubernetes RBAC guidance](https://kubernetes.io/docs/reference/access-authn-authz/rbac/#referring-to-resources)).
+Watch handlers only enqueue work; they do not write catalog data.
+
+Each service's proposed ConfigMap reconciliation loop reads both ConfigMaps
+afresh, validates each payload and their cross-ConfigMap code references, and
+publishes the valid pair as one immutable in-memory snapshot. It does not
+treat an event for one ConfigMap and an older cached copy of the other as a
+valid pair. A digest of the normalized pair identifies the desired catalog
+revision; retain both ConfigMap resource versions for error reporting. This
+digest is separate from the existing `alarmDictionaryVersion`. In the cluster
+pod, the loop feeds the existing alarm-definition collector for affected
+NodeClusterTypes; in the resources pod, it feeds the alarm-dictionary listener
+for affected ResourceTypes. The alarms pod does not watch these ConfigMaps.
+
+Track application of the desired revision by type. A type is applied after
+its required definition updates succeed and the relevant REST dictionary
+cache is invalidated; a registry-only edit may need no database write. Failed
+types remain pending for retry; the service reports the pair as fully applied
+only when every affected type is applied. Successful types may become visible
+before the rest. This is targeted reconciliation, not an atomic switch across
+types or services. After cache invalidation, the service signals the alarms
+pod through the private refresh endpoint described in
+[ConfigMap change propagation](#configmap-change-propagation). Failed signals
+are retried, while the existing hourly alarms fetch remains a recovery path.
+
+The loop requeues failed type reconciliations with backoff without waiting
+for another ConfigMap event. Each retry uses the latest valid desired pair,
+so a newer valid edit supersedes pending work.
+
+Separately, each service runs a periodic timer that enqueues a fresh read
+and validation of both ConfigMaps, followed by reconciliation when needed.
+This is a recovery path for missed watch events or interrupted startup work;
+it does not delay the initial fetch. Failed type syncs use the loop's backoff
+retry without waiting for this timer. Its interval has not yet been specified.
+
+The following sections cover incomplete pairs and cold starts.
+
+##### Partial ConfigMap update
+
+The two ConfigMaps are independent Kubernetes objects, so a normal live edit
+can expose their new values at different times. For illustration, consider an
+earlier valid pair without code `"58"` or a `BaremetalPowerHealth` mapping.
+An edit adds code `"58"` to the registry and `BaremetalPowerHealth: "58"` to
+the mapping. If the mapping arrives first, that candidate pair is invalid.
+On a change to either ConfigMap, each service rereads both, validates
+the candidate pair, and keeps its last valid pair if validation fails. It
+logs the validation error with both ConfigMap names and their available
+resource versions, then retries on subsequent changes and periodic rereads.
+It does not regenerate catalogs, invalidate REST caches, or signal the alarms
+pod from the invalid pair.
+
+When the registry edit adds code `"58"`, each service can validate the pair,
+reconcile affected dictionaries, invalidate its REST cache, and signal the
+alarms pod to refresh. A registry addition arriving first is compatible with
+the previous mapping because existing code meanings are retained. Each
+service's ConfigMap reconciliation loop owns catalog retries: if a
+NodeClusterType or ResourceType sync fails, the loop records that type and
+requeues it with backoff, even if no further ConfigMap edit occurs. It
+reports partial progress and claims the pair is applied to that service's
+catalog only after all affected types are persisted and its REST cache is
+invalidated. Successful types may be exposed while others retry. Cluster and
+resources may finish at different times; the result is eventual convergence,
+with no immediate cross-service update guarantee.
+
+##### Cold start during a partial edit
+
+If a cluster or resources pod starts after the new mapping is visible but
+before its required registry code is present, it has no last valid in-memory
+pair. The same policy applies if either ConfigMap or required data key is
+missing. It logs the validation error and retries reading both ConfigMaps
+after watch events and on the periodic reread. It does not regenerate
+definitions with fallback code `"0"` or signal the alarms pod from the invalid
+pair.
+
+Meanwhile, it retains the last catalog persisted in its database and keeps
+other REST operations available. Once the pair is valid, it reconciles affected
+types, invalidates its REST cache, and signals the alarms pod to refresh. The
+next dictionary GET builds its response from the persisted definitions and
+registry. If the second edit never arrives, the persisted catalog remains in
+place, and the service logs the unresolved validation error at a bounded
+interval. An
+invalid pair alone does not change Pod readiness; M-14 adds no readiness probe.
+
+##### ConfigMap change propagation
+
+**Why propagation is needed.** Today the alarms pod's
+[cluster client](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/alarms/internal/infrastructure/clusterserver.go#L220-L249) and
+[inventory client](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/alarms/internal/infrastructure/resourceserver.go#L217-L247)
+build their lookup maps by fetching the corresponding services' REST APIs at
+startup and every
+[hour](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/alarms/internal/infrastructure/infrastructure.go#L20).
+The alarms pod does not read either probable-cause ConfigMap, and the current
+collectors do not push catalog changes to it. Editing a ConfigMap therefore
+does not immediately change the alarms pod's maps. Even after cluster or
+resources regenerates its catalog, its REST dictionary cache and the alarms
+pod's cache can still hold the earlier data. Their existing refresh timers
+run independently, so completing one step does not refresh the next.
+
+Hot reload requires four propagation stages: detect and validate the new
+ConfigMap pair, reconcile the canonical catalogs, expose the new dictionaries
+through REST, and refresh the alarms pod's maps. The table summarizes the
+proposed M-14 changes; the preceding sections detail ConfigMap watches and
+failure behavior.
+
+| Stage | Proposed changes |
+|-------|------------------|
+| 1. Detect the change | Cluster and resources watch both named ConfigMaps and reread both at startup and periodically. Publish only a validated pair; an invalid candidate does not proceed to stages 2–4. |
+| 2. Reconcile catalogs | Handle either ConfigMap: mapping edits may change stored definition codes; cause-registry edits may change dictionary `probableCauses` metadata without changing definition rows. Retry failed types. |
+| 3. Expose dictionaries | Explicitly invalidate the cluster REST cache and use inventory's existing invalidation hook. The next dictionary GET, normally in stage 4, rebuilds the cache from updated catalog data. |
+| 4. Refresh the alarms pod | After REST invalidation, cluster or resources requests a private refresh for its source. The alarms pod fetches that source, retains its prior map on failure, and retries. |
+
+Implementation note: Use the project's existing logging conventions to record
+when each stage succeeds or fails, so a ConfigMap edit can be traced through
+the services.
+
+An alert-mapping-only edit changes `data.alert-mappings.yaml` while the
+cause-registry ConfigMap and collected PrometheusRule and Thanos rules remain
+unchanged. The persisted definitions already have the alert names needed for
+the lookup, so stage 2 does not need another rule fetch. A mapping to a code
+absent from the registry fails pair validation before stage 2.
+
+Severity still distinguishes definitions and live alerts, but no longer
+selects a cause code. Update affected rows by `alarm_definition_id` so their
+IDs remain stable, including shared Thanos rows. The targeted reconciliation
+must return write failures for retry; the current cluster collector logs and
+swallows some per-dictionary errors and cannot be reused unchanged for this
+step.
+
+A cause-registry-only edit changes `data.probable-causes.yaml` while the
+alert-mapping ConfigMap and collected PrometheusRule and Thanos rules remain
+unchanged. If the new pair validates, changing a used cause's description or
+shared standard reference, while preserving its meaning, changes the affected
+dictionaries' `probableCauses` responses without changing definition codes or
+requiring definition-row writes. A newly added code that no definition uses
+does not enter a dictionary. A change to the
+shared standard reference affects every dictionary because each includes
+code `"0"`; a description change affects dictionaries that list that code.
+Build each dictionary's `probableCauses` from its effective definition codes
+plus `"0"` and the validated registry. Invalidate the service's REST
+dictionary cache if any dictionary response changes; the proposal also uses
+the same stage-4 alarms refresh path, even if its definition-code lookup is
+unchanged. Normal collection continues to handle changes to the alerting
+rules themselves.
+
+Invalidation does not rebuild a REST cache immediately. The shared cache
+[`Invalidate`](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/common/cache/cache.go#L73-L79)
+method marks it stale, and the next
+[`Get`](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/common/cache/cache.go#L40-L70)
+runs its database-backed loader. Stage 4's
+[cluster dictionary GET](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/alarms/internal/infrastructure/clusterserver.go#L359-L375) and
+[inventory per-type dictionary GETs](https://github.com/openshift-kni/oran-o2ims/blob/c89f7adbfa09927a304a461bb01ddf612ccacf6e/internal/service/alarms/internal/infrastructure/resourceserver.go#L95-L117)
+normally trigger that load unless another API client makes a GET first. If
+loading fails, the proposed refresh must retry rather than publish a partial
+map.
+
+Stage 4 proposes `POST /internal/v1/alarm-catalog/refresh` in the alarms
+service's internal API overlay. The request identifies `cluster` or
+`inventory` as the source to refetch. Cluster and resources use one shared
+lightweight HTTP sender with the existing service URL, TLS transport, and
+audience-scoped token helpers; authorize only their service accounts on this
+route. The endpoint queues a refresh through the alarms pod's existing REST
+clients, and its worker retries failed fetches. A required inventory
+dictionary fetch failure must return an error rather than publish a partial
+map. Startup and hourly fetches remain recovery paths. The refresh itself
+does not rewrite existing `alarm_event_record` rows.
+
+##### Dictionary REST contract
+
+V13 defines the `AlarmDictionary` type in §3.2.6.2.8, Table 3.2.6.2.8-1,
+where `probableCauses` is mandatory with cardinality 1..N. In this repo,
+all six GET `200` responses reference the same shared OpenAPI
+`AlarmDictionary` schema, directly or as array items:
+
+| Service | GET endpoint | V13 status | `200` body |
+|---------|--------------|------------|------------|
+| Inventory | `/O2ims_infrastructureInventory/v2/resourceTypes/{resourceTypeId}/alarmDictionary` | §3.2.4.13.2.2 and §3.2.4.13.3.2 | `AlarmDictionary` |
+| Inventory | `/O2ims_infrastructureInventory/v2/alarmDictionaries/{alarmDictionaryId}` | §3.2.4.13.2.1 and §3.2.4.13.3.2 | `AlarmDictionary` |
+| Inventory | `/O2ims_infrastructureInventory/v2/alarmDictionaries` | §3.2.4.14.3.2 | `AlarmDictionary[]` |
+| Cluster | `/O2ims_infrastructureCluster/v1/nodeClusterTypes/{nodeClusterTypeId}/alarmDictionary` | Project-defined | `AlarmDictionary` |
+| Cluster | `/O2ims_infrastructureCluster/v1/alarmDictionaries/{alarmDictionaryId}` | Project-defined | `AlarmDictionary` |
+| Cluster | `/O2ims_infrastructureCluster/v1/alarmDictionaries` | Project-defined | `AlarmDictionary[]` |
+
+Adding `probableCauses` to the shared schema changes all six declared
+response contracts. V13 specifies the Inventory routes; the Cluster routes
+are project-defined public APIs.
+
+The current Inventory list GET returns complete dictionaries, including their
+`alarmDefinition` entries. With M-14, each list entry will also include its
+`probableCauses`, and each definition will carry the proposed
+`alarmAdditionalFields.probableCauseCode`. A list client can therefore see
+both the causes available in a dictionary and the code assigned to each
+alarm definition in the same response.
+
+The proposed `alarmAdditionalFields.probableCauseCode` associates each
+definition with a code. V13 §3.2.6.2.9 permits key-value
+`alarmAdditionalFields`, but does not prescribe this key. It is our visible
+extension to the public dictionary response and the existing REST channel by
+which the alarms pod obtains the code; the alarms pod reads neither ConfigMap.
+It matches the definition by `(alarmName, severity)` and derives the event's
+`probableCauseId` from the returned code.
+
+Separately, v13 §3.2.6.2.8 requires a `probableCauses` list in each
+dictionary; §3.2.6.2.10 defines each cause's code and description. Our
+one-code-per-alert-name design returns one entry for each **distinct** code
+used by that dictionary's effective definitions, plus reserved code `"0"`.
+Multiple definitions using one code share one entry. The response does not
+copy the entire cause registry into every dictionary. Every definition code
+must have a matching entry in its dictionary's list. The list describes the
+causes this implementation may assign to alarm events for that dictionary;
+the per-definition extension links an alarm kind to one of those causes.
+
+| Example dictionary | Codes on its definitions | Codes in `probableCauses` |
+|--------------------|--------------------------|---------------------------|
+| Inventory: `BaremetalFanHealth`, `BaremetalPowerHealth` | `321`, `58` | `0`, `58`, `321` |
+| Cluster: `KubePersistentVolumeFillingUp`, `ACMMetricsCollectorFederationError` | `343`, `203` | `0`, `203`, `343` |
+
+Each list entry carries a `probableCauseCode` string and
+`probableCauseDescription`. V13 §3.2.6.2.10 permits an optional
+`standardReference`; this design supplies one for every code from the shared
+3GPP registry. When cluster or resources builds a dictionary response, it
+uses the validated payload from the cause-registry ConfigMap's
+`data.probable-causes.yaml`. The selected `standard.probableCauses` key and
+value become the code and description. The three shared `standard` fields
+become each entry's `standardReference`.
+The alert-mapping ConfigMap supplies only the alert-name-to-code association.
+The current registry therefore produces this reference for every entry:
+
+```json
+{
+  "standardReference": {
+    "standardDefinitionOrganization": "3GPP",
+    "standardSpecification": "TS 28.111, Annex B",
+    "versionOrRelease": "18.8.0"
+  }
+}
+```
+
+V13 §3.2.6.2.11 requires those three fields when `standardReference` is
+present. The ConfigMap's `standard.sourceUrl` is a review link; it is not a
+field in the v13 REST `StandardReference` type.
+
+Add the required `probableCauses` array and `ProbableCause` and
+`StandardReference` component schemas to the shared OpenAPI definition.
+The existing `alarmAdditionalFields` object can carry the new code without
+a dedicated top-level field. Regenerate the Inventory and Cluster API types
+and their clients from the changed schema.
+
+##### Event identity, storage, and coverage
+
+**`probableCauseId` identity — derived from the code alone.** `ProbableCause`
+uses a String `probableCauseCode`, while the event stores a UUID. Define a
+fixed, committed namespace constant and compute
+`probableCauseId = UUIDv5(oranProbableCauseNamespace, probableCauseCode)`.
+The input is the canonical decimal code string only, never a dictionary,
+cluster, O-Cloud, or severity. Code `"0"` yields a stable, nonzero fallback
+UUID that the alarms pod can calculate without a dictionary lookup.
+
+The two ConfigMaps have separate roles: the alert-mapping ConfigMap selects a
+code by alert name, while the cause-registry ConfigMap defines that code's
+description and shared standard reference. Because `probableCauseId` is derived
+from the code, a code used in an event must retain its meaning. Reassigning or
+removing its registry entry would prevent reliable interpretation of historical
+IDs. A dictionary describes current definitions and may omit codes used only
+by older events. Specify how registry edits are checked against historically
+used codes across restarts, and how clients resolve historical IDs when current
+dictionaries omit those codes. The existing dictionary upsert and
+`alarmDictionaryVersion` behavior remain unchanged.
+
+**Database schema.** The existing cluster and resources
+`alarm_definition.alarm_additional_fields` JSONB columns can store the code;
+no new column is needed there. The alarms database already has
+`alarm_event_record.probable_cause_id`, but currently permits NULL. If the
+nonzero guarantee applies to every writer, tighten its existing pre-GA
+baseline to `NOT NULL` plus a check rejecting the all-zero UUID. No new
+incremental migration is needed under the repository's pre-GA convention.
+
+**Coverage observability.** Alert names change across OCP/ACM releases. Log
+and count names missing from the alert-mapping ConfigMap, as well as event
+lookups that fall back to `"0"`; explicit reviewed `"0"` mappings should be
+distinguishable from misses. Review the alert-name conversion table when
+platform alert rules change or the selected probable-cause standard is updated.
+
+**Not implemented in M-14.** This proposal will not implement an
+`expr`/metric-based classifier. Alert-name mapping and the Indeterminate
+fallback are the complete proposed classification mechanism.
+
+**Compliance note.** v13 requires a `probableCauseId` on the event and a
+`probableCauses` list in each dictionary; it does not mandate this 3GPP
+classification. The proposed code `"0"` fallback provides a nonzero event ID
+on every lookup miss, while the quality of a specific cause depends on the
+reviewed mapping.
 
 #### Purge Alarms + Task Operations (M-11, M-12, M-13)
 
@@ -539,7 +886,7 @@ owns alarm mutations via `PatchAlarm`):
 for purge (matching `PatchAlarm`), and `role:o2ims-admin` + `role:o2ims-reader`
 for the task-operation GETs (matching `GetAlarms`).
 
-#### DB Schema additions: purge + task operations (M-11, M-12, M-13)
+##### DB Schema additions: purge + task operations (M-11, M-12, M-13)
 
 **`alarm_event_record`** — add soft-purge state (modify the existing
 `000002_create_alarm_event_record_table` baseline in place, per AGENTS.md):
@@ -648,12 +995,13 @@ are handled in the OpenAPI spec and serialization layer, not the schema.
 | `internal/service/alarms/api/server.go` | New handlers: `PurgeAlarms`, `GetTaskOperations`, `GetTaskOperation`; async worker + advisory lock | [M-11](#52-gap-assessment), [M-12](#52-gap-assessment) |
 | `internal/service/alarms/serve.go` | Startup restart-recovery + terminal-state reaping of task operations | [M-11](#52-gap-assessment) |
 | `config/rbac/oran_o2ims_user_roles.yaml` | Add `create` on `/alarms/purge` to maintainer-role; task GETs already covered by reader wildcard (DD-004) | [M-11](#52-gap-assessment) |
-| `internal/service/{resources,cluster}/collector/collector_alarms.go` | Build dictionary `probableCauses` (always incl. `indeterminate`) + associate codes to definitions | [M-14](#52-gap-assessment) |
-| `internal/service/{resources,cluster}/.../alarm_probable_cause_map.yaml` (new, embedded) | Versioned `alertName → probableCause` table bootstrapped from OCP/ACM catalogs + loader | [M-14](#52-gap-assessment) |
-| `internal/service/{resources,cluster}/db/models/` + migrations | Persist probable causes (code + code-derived UUIDv5) + definition association | [M-14](#52-gap-assessment) |
-| `internal/service/{resources,cluster}/api/openapi.yaml` | Expose `probableCauses` in the `alarmDictionaries` response | [I-3](#32-gap-assessment), [M-14](#52-gap-assessment) |
-| `internal/service/alarms/internal/infrastructure/{resourceserver,clusterserver}.go` | Carry probable-cause id through the existing dictionary lookup | [M-14](#52-gap-assessment) |
-| `internal/service/alarms/internal/alertmanager/converter.go` | Set code-derived `probableCauseId`; assign the `indeterminate` id on any lookup miss (incl. missing `objectTypeId`) so it is never nil/zero | [M-14](#52-gap-assessment) |
+| `docs/proposals/o2ims-v13-assets/probable-cause-mapping-review.yaml` (proposed manifests), two payload schemas, and deployment configuration | Validate and install the cause-registry and alert-mapping ConfigMaps in `oran-o2ims` | [M-14](#52-gap-assessment) |
+| Cluster collector and resources alarm listener | Validate the ConfigMap pair, map each alert name to one code, write it to the existing definition JSONB field, and build dictionary `probableCauses` (always including `"0"`) | [M-14](#52-gap-assessment) |
+| Cluster and resources ConfigMap watchers / REST dictionary caches | Reread and validate the pair on either change, retry failed reconciliation, and invalidate REST cache entries after successful updates | [M-14](#52-gap-assessment) |
+| `internal/service/common/api/openapi.yaml` | Add required `probableCauses` to the shared `AlarmDictionary` schema and define `ProbableCause` and `StandardReference` for Inventory and Cluster responses | [I-3](#32-gap-assessment), [M-14](#52-gap-assessment) |
+| `internal/service/alarms/internal/infrastructure/{resourceserver,clusterserver}.go` | Carry the definition's probable-cause code through the existing dictionary lookup | [M-14](#52-gap-assessment) |
+| `internal/service/alarms/internal/alertmanager/converter.go` | Set code-derived `probableCauseId`; assign the UUID for `"0"` on any lookup miss (including missing `objectTypeId`) | [M-14](#52-gap-assessment) |
+| Alarms cache refresh path + `alarm_event_record` baseline | Refresh lookup maps after catalog changes; reject NULL and zero `probable_cause_id` for every writer | [M-14](#52-gap-assessment) |
 
 ---
 
@@ -679,7 +1027,7 @@ configuration changes. All breaking changes are **REST API consumer-facing**
 | PR 2 | Monitoring non-breaking additions | Non-breaking | Monitoring | ✅ Merged ([#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179)) |
 | PR 3 | Monitoring v2 breaking changes | Breaking (API consumers) | Monitoring | ✅ Merged ([#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179)) |
 | PR 4 | Purge Alarms + Task Operations | Non-breaking (additive endpoints) | Monitoring | ⬜ Open (M-11–M-13) |
-| PR 5 | `probableCauseId` population | Non-breaking (additive) | Monitoring, Inventory | ⬜ Open (M-14) |
+| PR 5 | `probableCauseId` population | Non-breaking (additive) | Monitoring, Inventory, Cluster | ⬜ Open (M-14, I-3) |
 
 ### PR 1: Inventory + Provisioning Spec Alignment ✅ Merged
 
@@ -735,14 +1083,33 @@ resources under the current (v2) monitoring path:
 | RBAC | Add `alarms/purge` + `taskOperations` paths; restrict purge beyond reader-role |
 | Tests | Repo (eligibility, hard vs soft purge, no-resurrection, advisory-lock single-runner), server (202/409/validation/404), worker (COMPLETED/FAILED), restart recovery |
 
+### PR 5: probableCauseId Population
+
+Self-contained M-14 and I-3 work across the Cluster, Inventory, and Monitoring
+services. Cluster and resources assign cause codes to catalog definitions; the
+alarms service reads those codes from dictionary REST responses and derives
+event UUIDs.
+
+| Item | Change |
+|------|--------|
+| ConfigMaps and RBAC | Bundle the two OLM-owned cause-registry and alert-mapping ConfigMaps. Grant cluster and resources named ConfigMap `get`, `list`, and `watch` access. |
+| Validation and loading | Embed separate payload schemas, validate both ConfigMaps and their code references as a pair, and retry invalid or incomplete pairs without replacing the last valid mapping. |
+| Catalog reconciliation | Map each discovered alert name to one code, store it in the existing definition JSONB field, preserve definition IDs on mapping edits, and build each dictionary's distinct causes plus code `"0"`. Reconcile affected types with retry when either ConfigMap changes. See [ConfigMap watches and reconciliation](#configmap-watches-and-reconciliation), [Partial ConfigMap update](#partial-configmap-update), and [Cold start during a partial edit](#cold-start-during-a-partial-edit). |
+| Dictionary REST | Extend the shared OpenAPI schema with `probableCauses`, `ProbableCause`, and `StandardReference`; regenerate clients. Build all six dictionary GET responses from persisted codes and the registry, without new Cluster or Inventory columns. |
+| Event conversion and database | Cache the code beside each definition ID, derive `probableCauseId` with the fixed code-only UUIDv5 namespace, and use the nonzero Indeterminate UUID on every lookup miss. Tighten the existing alarms database baseline to reject NULL and zero cause IDs. |
+| Cache propagation | Invalidate affected Cluster and Inventory REST dictionaries after reconciliation. Add the private, source-specific alarms refresh endpoint and sender; retry failed fetches without replacing a valid alarms map with a partial one. Keep the hourly fetch as recovery. See [ConfigMap change propagation](#configmap-change-propagation). |
+| Unit tests | Follow the existing Ginkgo/Gomega style with fake Kubernetes clients, mocked repositories and REST clients, and `httptest`. Cover YAML validation, code assignment, dictionary conversion, UUID/fallback behavior, and refresh error paths. |
+| Envtest | Verify ConfigMap LIST/WATCH and reconciliation behavior where fake clients cannot establish API-server event semantics. |
+
 ### Ordering Rationale
 
 | Order | Reason |
 |-------|--------|
 | Inventory/Provisioning first | Trivial changes; clears the backlog early |
 | Monitoring non-breaking before breaking | New fields/endpoints available before the URL path changes. `objectClass` verified before making it mandatory. `eventFilter` added alongside `filter` in v1; `filter` removed in PR 3 with the v2 bump. |
-| Breaking changes last | Clean cutover after all features are in place |
+| Monitoring v2 cutover (PR 3) | Complete the breaking path and field changes before adding the remaining features to the stable v2 API. |
 | Purge/tasks (PR 4) after the v2 bump | Additive endpoints land cleanly on the stabilized v2 path; the suppression touches the Alertmanager sync path, so isolating it in its own PR limits blast radius. Could ship earlier under v1 if prioritized — the endpoints are v1.2.0 features. |
+| Probable cause (PR 5) after the v2 bump | Builds on the current Monitoring event API and shared dictionary schema. It is independent of PR 4 and can be implemented separately. |
 
 ---
 
@@ -754,12 +1121,16 @@ resources under the current (v2) monitoring path:
 |-------|---------|-------------|
 | Code generation | `make generate && make manifests && make bundle` | After API/CRD changes |
 | Full CI pipeline | `make ci-job` | Every PR (format, vet, lint, test, envtest, coverage, bundle-check) |
-| End-to-end tests | `make test-e2e` | Changes touching alarm flows or controller logic |
+| Envtest | `make test-envtest` | PR 5 ConfigMap LIST/WATCH and reconciliation changes; also run by `make ci-job` |
+| Repository end-to-end tests | `make test-e2e` | Controller logic, hardware manager, or provisioning workflow changes |
 | Go lint | `make golangci-lint` | Go file changes |
 | YAML lint | `make yamllint` | OpenAPI spec changes |
 | Markdown lint | `make markdownlint` | Documentation changes |
 
 ### Functional Verification (Monitoring)
+
+The checks below describe the already merged Monitoring API work in PRs 2–3.
+PR 5's unit and envtest scope is listed above.
 
 | Test | Description |
 |------|-------------|
@@ -830,6 +1201,13 @@ resources under the current (v2) monitoring path:
 | 3.5 | Pivot M-14 to code-only id (PR 5196) | Code-only `probableCauseId = UUIDv5(ns, code)`; `indeterminate` a reserved code in every dictionary. Retires the (impossible, resource-scoped) reserved fallback dictionary, the record dict-id column, revisions, pruning, and backfill. |
 | 3.6 | M-14 resolution contract (PR 5196) | Clarify resolution: append-only probable-cause catalog is the authoritative source (codes never removed/repurposed) so historical ids stay resolvable; `indeterminate` is a documented global built-in resolvable without a dictionary. No new machinery. |
 | 3.7 | Sync status with merged v13 work (PR 5196) | Address @rauherna review: (1) refresh §5.2 — M-1/M-2/M-4/M-6–M-10 merged in [#5179](https://github.com/openshift-kni/oran-o2ims/pull/5179) (API now v2.2.0, `/v2/` path), M-3 shipped without ETag, M-5 emits root-relative `objectRef`, only M-11–M-14 open; mark PRs 1–3 merged and split M-14 into PR 5. (2) Appendix C targets `/v2/` directly (PR 3 cutover merged). (3) Fold the `task_operation` table + `one_active_purge` index into the existing `000002` baseline per AGENTS.md (drop the `000005` migration). |
+| 3.8 | Use one operator-managed ConfigMap for M-14 | Replace the embedded mapping and optional extension with one complete cause registry and one code per alert name. Use code `"0"` as the Indeterminate fallback; describe validation, reload, and cache propagation requirements. |
+| 3.9 | Split M-14 configuration into two ConfigMaps | Place the shared cause registry and alert-name mapping in separate operator-supplied ConfigMaps; validate and apply them as a pair, with retry after partial edits and unready startup until a valid pair is available. |
+| 3.10 | Version M-14 payloads independently | Give the cause registry and alert mapping separate schemas and independent `schemaVersion` values; retain cross-ConfigMap code validation before applying the pair. |
+| 3.11 | Keep services available during an invalid ConfigMap pair | Replace the unready startup policy from 3.9: log the error, retain the persisted catalog, and retry without applying fallback codes or changing Pod readiness. |
+| 3.12 | Detail M-14 packaging and reconciliation contract | Document two OLM-owned ConfigMaps, namespaced RBAC in the generated CSV, two embedded schemas, strict validation, empty-map behavior, and per-type reconciliation. |
+| 3.13 | Describe M-14 change propagation | Explain why independent refresh timers prevent immediate hot reload, then add the four-stage path from ConfigMap watches to a proposed private alarms refresh endpoint. |
+| 3.14 | Clarify M-14 dictionary REST contract | Identify the implementation-defined code field, the required deduplicated per-dictionary cause list, both exposed routes, and the shared OpenAPI types. |
 
 ---
 
